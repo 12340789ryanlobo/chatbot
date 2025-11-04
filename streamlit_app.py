@@ -1,56 +1,96 @@
-import streamlit as st
-from openai import OpenAI
+import streamlit as st, random, string, requests
 
-# Show title and description.
-st.title("💬 Chatbot")
-st.write(
-    "This is a simple chatbot that uses OpenAI's GPT-3.5 model to generate responses. "
-    "To use this app, you need to provide an OpenAI API key, which you can get [here](https://platform.openai.com/account/api-keys). "
-    "You can also learn how to build this app step by step by [following our tutorial](https://docs.streamlit.io/develop/tutorials/llms/build-conversational-apps)."
-)
+# --- Title ---
+st.title("Hangman Chatbot")
 
-# Ask user for their OpenAI API key via `st.text_input`.
-# Alternatively, you can store the API key in `./.streamlit/secrets.toml` and access it
-# via `st.secrets`, see https://docs.streamlit.io/develop/concepts/connections/secrets-management
-openai_api_key = st.text_input("OpenAI API Key", type="password")
-if not openai_api_key:
-    st.info("Please add your OpenAI API key to continue.", icon="🗝️")
-else:
+# --- Online words (cached). Fallback if offline. ---
+URLS = [
+    "https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt",
+    "https://raw.githubusercontent.com/dwyl/english-words/master/words_alpha.txt",
+]
+FALLBACK = ["python","streamlit","hangman","variable","function","keyboard","random","search","network","binary"]
 
-    # Create an OpenAI client.
-    client = OpenAI(api_key=openai_api_key)
+@st.cache_data(show_spinner=False)
+def load_words(min_len=4, max_len=10, cap=5000):
+    for u in URLS:
+        try:
+            r = requests.get(u, timeout=8); r.raise_for_status()
+            words = [w.strip() for w in r.text.splitlines() if w.strip().isalpha()]
+            words = [w.upper() for w in words if min_len <= len(w) <= max_len]
+            if words:
+                random.shuffle(words); return words[:cap]
+        except Exception: pass
+    return [w.upper() for w in FALLBACK if min_len <= len(w) <= max_len]
 
-    # Create a session state variable to store the chat messages. This ensures that the
-    # messages persist across reruns.
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+WORDS = load_words()
 
-    # Display the existing chat messages via `st.chat_message`.
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+# --- State ---
+ss = st.session_state
+if "word" not in ss: ss.word = random.choice(WORDS)
+if "guessed" not in ss: ss.guessed = set()
+if "history" not in ss: ss.history = []
 
-    # Create a chat input field to allow the user to enter a message. This will display
-    # automatically at the bottom of the page.
-    if prompt := st.chat_input("What is up?"):
+# Quick reset up top
+if st.button("New Word 🔄", type="secondary"):
+    ss.word, ss.guessed, ss.history = random.choice(WORDS), set(), []
+    st.rerun()
 
-        # Store and display the current prompt.
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
+# --- Helpers ---
+norm  = lambda s: "".join(ch for ch in s if ch.isalpha() or ch in " -").upper()
+board = lambda w,g: " ".join(c if (c in " -" or c.upper() in g) else "_" for c in w)
+won   = lambda w,g: set(ch for ch in w if ch.isalpha()).issubset({x.upper() for x in g})
 
-        # Generate a response using the OpenAI API.
-        stream = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": m["role"], "content": m["content"]}
-                for m in st.session_state.messages
-            ],
-            stream=True,
-        )
+def host_reply(msg: str):
+    disp = board(ss.word, ss.guessed)
+    gl = ", ".join(sorted({x.upper() for x in ss.guessed})) or "—"
+    if won(ss.word, ss.guessed):
+        return f"{msg}\n\n```text\n{disp}\n```\nGuessed: {gl}\n\n**Answer:** {ss.word}"
+    return f"{msg}\n\n```text\n{disp}\n```\nGuessed: {gl}"
 
-        # Stream the response to the chat using `st.write_stream`, then store it in 
-        # session state.
-        with st.chat_message("assistant"):
-            response = st.write_stream(stream)
-        st.session_state.messages.append({"role": "assistant", "content": response})
+# --- Render history ---
+for m in ss.history:
+    with st.chat_message(m["role"]): st.markdown(m["content"])
+
+# --- Initial assistant line ---
+if not ss.history:
+    ai = host_reply("Welcome! Guess a letter or the full word.")
+    ss.history.append({"role":"assistant","content":ai})
+    st.chat_message("assistant").markdown(ai)
+
+# --- Handle guesses ---
+if user := st.chat_input("Your guess:"):
+    st.chat_message("user").markdown(user)
+    ss.history.append({"role":"user","content":user})
+
+    g = norm(user)
+    result = "Please enter a letter or a word."
+    if g:
+        if len(g) == 1:
+            if g in {x.upper() for x in ss.guessed}:
+                result = f"You already tried **{g}**."
+            else:
+                ss.guessed.add(g)
+                if g in ss.word:
+                    # 🔑 If this letter completes the word, celebrate now (not later)
+                    if won(ss.word, ss.guessed):
+                        result = "🎉 Correct! You solved it!"
+                    else:
+                        result = f"**{g}** is in the word! 🎯"
+                else:
+                    result = f"**{g}** is not in the word."
+        else:
+            if g == norm(ss.word):
+                ss.guessed |= {c for c in ss.word if c.isalpha()}
+                result = "🎉 Correct! You solved it!"
+            else:
+                result = "Not quite. Try again."
+
+    ai = host_reply(result)
+    st.chat_message("assistant").markdown(ai)
+    ss.history.append({"role":"assistant","content":ai})
+
+    # Inline "Play Again" button when solved
+    if won(ss.word, ss.guessed):
+        if st.button("Play Again 🎮"):
+            ss.word, ss.guessed, ss.history = random.choice(WORDS), set(), []
+            st.rerun()
